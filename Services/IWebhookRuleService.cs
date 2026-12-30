@@ -60,7 +60,7 @@ public interface IWebhookRuleService
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>List of team abbreviations.</returns>
-    Task<List<string>> GetTeamsWithEnabledRulesAsync(CancellationToken cancellationToken = default);
+    Task<List<string>> GetTeamsWithRulesAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Gets all enabled rules for a team, grouped by event type.
@@ -96,4 +96,36 @@ public interface IWebhookRuleService
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Number of logs deleted.</returns>
     Task<int> CleanupOldLogsAsync(int daysToKeep = 14, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Gets the pause in effect for a team's webhooks.
+    /// </summary>
+    /// <param name="teamAbbrev">The team abbreviation.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The pause, or null when webhooks are not paused.</returns>
+    Task<WebhookPause?> GetPauseAsync(string teamAbbrev, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Pauses a team's webhooks without changing which rules are enabled.
+    /// </summary>
+    /// <param name="teamAbbrev">The team abbreviation.</param>
+    /// <param name="gameId">The only game to pause for, or null to pause until resumed.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task PauseAsync(string teamAbbrev, int? gameId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Resumes a team's webhooks.
+    /// </summary>
+    /// <param name="teamAbbrev">The team abbreviation.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task ResumeAsync(string teamAbbrev, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Checks whether a rule may fire right now: it is still enabled and its team is not paused for the game.
+    /// </summary>
+    /// <param name="ruleId">The rule ID.</param>
+    /// <param name="gameId">The game the event belongs to.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>True if the webhook may be sent.</returns>
+    Task<bool> CanFireAsync(int ruleId, int gameId, CancellationToken cancellationToken = default);
 }

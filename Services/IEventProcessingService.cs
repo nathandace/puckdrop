@@ -22,6 +22,17 @@ public interface IEventProcessingService
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Fires a team's "game starting soon" webhooks, once per game.
+    /// </summary>
+    /// <param name="gameId">The game ID.</param>
+    /// <param name="team">The team whose rules should fire.</param>
+    /// <param name="homeTeam">The home team abbreviation.</param>
+    /// <param name="awayTeam">The away team abbreviation.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task ProcessGameStartingSoonAsync(
+        int gameId, string team, string homeTeam, string awayTeam, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Cleans up old processed events from the database.
     /// </summary>
     /// <param name="olderThan">Remove events older than this date.</param>

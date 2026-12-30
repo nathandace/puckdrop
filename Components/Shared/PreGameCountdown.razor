@@ -80,9 +80,9 @@
                     <h4>Season Series</h4>
                 </div>
                 <div class="series-record">
-                    <span class="away-wins">@AwayTeamAbbrev: @SeasonSeries.Count(g => g.AwayWon)</span>
+                    <span class="away-wins">@AwayTeamAbbrev: @SeasonSeries.Count(g => g.Winner == AwayTeamAbbrev)</span>
                     <span class="series-divider">-</span>
-                    <span class="home-wins">@HomeTeamAbbrev: @SeasonSeries.Count(g => !g.AwayWon)</span>
+                    <span class="home-wins">@HomeTeamAbbrev: @SeasonSeries.Count(g => g.Winner == HomeTeamAbbrev)</span>
                 </div>
                 <div class="series-games">
                     @foreach (var game in SeasonSeries.OrderByDescending(g => g.Date).Take(5))
@@ -181,5 +181,6 @@
         public int AwayScore { get; set; }
         public int HomeScore { get; set; }
         public bool AwayWon => AwayScore > HomeScore;
+        public string Winner => AwayWon ? AwayTeamAbbrev : HomeTeamAbbrev;
     }
 }

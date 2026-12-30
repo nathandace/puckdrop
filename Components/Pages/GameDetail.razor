@@ -569,7 +569,7 @@ else
     private static string FormatPlusMinus(int pm) => pm > 0 ? $"+{pm}" : pm.ToString();
     private static string GetPlusMinusClass(int pm) => pm switch { > 0 => "stat-positive", < 0 => "stat-negative", _ => "" };
     private static string FormatFaceoffPct(double? pct) => pct.HasValue ? $"{pct.Value:P0}" : "-";
-    private static string FormatSavePct(double? pct) => pct.HasValue ? $".{(pct.Value * 1000):000}" : "-";
+    private static string FormatSavePct(double? pct) => pct.HasValue ? pct.Value.ToString("0.000").TrimStart('0') : "-";
     private static string GetSavePctClass(double? pct) => pct switch { >= 0.920 => "stat-highlight", < 0.880 => "stat-negative", _ => "" };
     private static string GetDecisionClass(string? dec) => dec switch { "W" => "decision-win", "L" => "decision-loss", "O" => "decision-ot", _ => "" };
     private static string GetSaves(GoalieStats g) => g.SaveShotsAgainst?.Split('-').FirstOrDefault() ?? "-";

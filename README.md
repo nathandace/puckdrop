@@ -8,7 +8,7 @@ A real-time NHL game tracker with webhook support for home automation. Track you
 - **Team Dashboard** - Follow your favorite teams with schedules, rosters, and standings
 - **Player Stats** - Detailed player statistics and career information
 - **Webhook Integration** - Trigger smart home automations on game events
-- **Home Assistant Ready** - Built-in support for Home Assistant webhooks with team colors
+- **Home Assistant Ready** - Webhooks with team colors, plus an API for dashboards and voice control
 
 ## Webhook Events
 
@@ -26,6 +26,9 @@ Configure webhooks to trigger on any of these events:
 | `PeriodEnd` | When a period ends |
 | `GameStart` | When the game starts (period 1) |
 | `GameEnd` | When the game ends |
+| `TeamWin` / `TeamLoss` | When the result is final |
+| `OvertimeStart` / `ShootoutStart` | When overtime or a shootout begins |
+| `GameStartingSoon` | 30 minutes before the scheduled start (`PreGameReminderMinutes` in `appsettings.json`) |
 
 ## Webhook Payload
 
@@ -184,6 +187,84 @@ actions:
             brightness: 255
         - delay:
             milliseconds: 500
+```
+
+### Dashboard and Voice Control
+
+Puck Drop has a small JSON API. `team` is optional everywhere and defaults to your favorite team.
+
+| Request | What it does |
+|---------|--------------|
+| `GET /api/status?team=STL` | Live or next game, and whether webhooks are on |
+| `GET /api/schedule?team=STL&count=5` | Live game (if any) and upcoming games |
+| `GET /api/webhooks` | Webhook rules and whether each is enabled |
+| `POST /api/webhooks/{id}/enable` or `/disable` | Turn one webhook on or off |
+| `POST /api/webhooks/pause-game?team=STL` | Silence webhooks for the live or next game only |
+| `POST /api/webhooks/pause?team=STL` | Silence webhooks until resumed |
+| `POST /api/webhooks/resume?team=STL` | End either kind of pause |
+
+Pausing leaves each rule's own on/off setting alone, and events missed while paused are not sent later.
+Like the web page, the API has no login, so keep Puck Drop on your home network.
+
+Add this to `configuration.yaml`, with your Puck Drop address, and restart Home Assistant:
+
+```yaml
+rest:
+  - resource: http://YOUR_PI_IP:5050/api/status
+    scan_interval: 30
+    sensor:
+      - name: Puck Drop Game
+        unique_id: puckdrop_game
+        value_template: "{{ value_json.game.summary if value_json.game else 'No game' }}"
+        json_attributes_path: "$.game"
+        json_attributes: [state, startTimeUtc, opponentName, isHome, venue, score, opponentScore]
+      - name: Puck Drop Webhook Mode
+        unique_id: puckdrop_webhook_mode
+        value_template: "{{ value_json.webhooks.mode }}"
+
+rest_command:
+  puckdrop_pause:
+    url: http://YOUR_PI_IP:5050/api/webhooks/pause
+    method: post
+  puckdrop_pause_game:
+    url: http://YOUR_PI_IP:5050/api/webhooks/pause-game
+    method: post
+  puckdrop_resume:
+    url: http://YOUR_PI_IP:5050/api/webhooks/resume
+    method: post
+
+template:
+  - switch:
+      - name: Hockey Alerts
+        unique_id: puckdrop_hockey_alerts
+        state: "{{ is_state('sensor.puck_drop_webhook_mode', 'on') }}"
+        turn_on:
+          - action: rest_command.puckdrop_resume
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.puck_drop_webhook_mode
+        turn_off:
+          - action: rest_command.puckdrop_pause
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.puck_drop_webhook_mode
+```
+
+Expose **Hockey Alerts** to Assist to say "turn off hockey alerts". For just one game, add this automation:
+
+```yaml
+alias: Mute hockey for this game
+triggers:
+  - trigger: conversation
+    command:
+      - "mute hockey for (this|the|tonight's) game"
+      - "no hockey alerts tonight"
+actions:
+  - action: rest_command.puckdrop_pause_game
+  - action: homeassistant.update_entity
+    target:
+      entity_id: sensor.puck_drop_webhook_mode
+  - set_conversation_response: "Okay, hockey alerts are off for this game."
 ```
 
 ## Tech Stack

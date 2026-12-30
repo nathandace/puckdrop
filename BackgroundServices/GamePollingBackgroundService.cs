@@ -17,20 +17,17 @@ public class GamePollingBackgroundService : BackgroundService
     private readonly GameStateContainer _gameState;
     private readonly ILogger<GamePollingBackgroundService> _logger;
     private readonly NhlApiOptions _options;
+    private readonly WebhookOptions _webhookOptions;
 
     private TimeSpan PollingInterval => TimeSpan.FromSeconds(_options.Polling.ActiveIntervalSeconds);
     private TimeSpan IdleInterval => TimeSpan.FromSeconds(_options.Polling.IdleIntervalSeconds);
     private TimeSpan LiveGameCheckInterval => TimeSpan.FromSeconds(_options.Polling.LiveGameCheckIntervalSeconds);
-    private TimeSpan UpcomingGameCheckInterval => TimeSpan.FromSeconds(_options.Polling.UpcomingGameCheckIntervalSeconds);
 
     private DateTime _lastLiveGameCheck = DateTime.MinValue;
-    private DateTime _lastUpcomingGameCheck = DateTime.MinValue;
     private DateTime _lastCleanup = DateTime.MinValue;
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromHours(6);
     // Dictionary of team abbreviation -> live game ID for teams with webhook rules
     private readonly Dictionary<string, int> _webhookTeamLiveGames = new();
-    // Dictionary of team abbreviation -> upcoming game info for pre-game notifications
-    private readonly Dictionary<string, UpcomingGameInfo> _upcomingGames = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="GamePollingBackgroundService"/> class.
@@ -39,23 +36,19 @@ public class GamePollingBackgroundService : BackgroundService
     /// <param name="gameState">The game state container.</param>
     /// <param name="logger">The logger.</param>
     /// <param name="options">The NHL API configuration options.</param>
+    /// <param name="webhookOptions">The webhook configuration options.</param>
     public GamePollingBackgroundService(
         IServiceScopeFactory scopeFactory,
         GameStateContainer gameState,
         ILogger<GamePollingBackgroundService> logger,
-        IOptions<NhlApiOptions> options)
+        IOptions<NhlApiOptions> options,
+        IOptions<WebhookOptions> webhookOptions)
     {
         _scopeFactory = scopeFactory;
         _gameState = gameState;
         _logger = logger;
         _options = options.Value;
-    }
-
-    private class UpcomingGameInfo
-    {
-        public int GameId { get; set; }
-        public DateTime StartTime { get; set; }
-        public bool ReminderSent { get; set; }
+        _webhookOptions = webhookOptions.Value;
     }
 
     /// <summary>
@@ -78,6 +71,7 @@ public class GamePollingBackgroundService : BackgroundService
                 if (DateTime.UtcNow - _lastLiveGameCheck > LiveGameCheckInterval)
                 {
                     await CheckWebhookTeamsLiveGamesAsync(stoppingToken);
+                    await SendPreGameRemindersAsync(stoppingToken);
                     _lastLiveGameCheck = DateTime.UtcNow;
                 }
 
@@ -101,8 +95,9 @@ public class GamePollingBackgroundService : BackgroundService
 
                     if (isFinished)
                     {
-                        // Game is finished and we have the data - no need to keep polling
-                        await Task.Delay(IdleInterval, stoppingToken);
+                        // Game is finished and we have the data - no need to keep polling it,
+                        // but keep pace for any live webhook games
+                        await Task.Delay(_webhookTeamLiveGames.Count > 0 ? PollingInterval : IdleInterval, stoppingToken);
                         continue;
                     }
 
@@ -167,18 +162,16 @@ public class GamePollingBackgroundService : BackgroundService
         var landingTask = nhlApiClient.GetGameLandingAsync(gameId.Value, cancellationToken);
         var playByPlayTask = nhlApiClient.GetPlayByPlayAsync(gameId.Value, cancellationToken);
         var boxscoreTask = nhlApiClient.GetBoxscoreAsync(gameId.Value, cancellationToken);
-        var shiftChartTask = nhlApiClient.GetShiftChartAsync(gameId.Value, cancellationToken);
 
-        await Task.WhenAll(landingTask, playByPlayTask, boxscoreTask, shiftChartTask);
+        await Task.WhenAll(landingTask, playByPlayTask, boxscoreTask);
 
         // Results are already available after WhenAll - use .Result since tasks are completed
         var landing = landingTask.Result;
         var playByPlay = playByPlayTask.Result;
         var boxscore = boxscoreTask.Result;
-        var shiftChart = shiftChartTask.Result;
 
         // Update state
-        _gameState.UpdateAll(landing, playByPlay, boxscore, shiftChart);
+        _gameState.UpdateAll(landing, playByPlay, boxscore, shiftChart: null);
 
         // Process events for webhooks
         if (landing != null && playByPlay != null)
@@ -203,7 +196,8 @@ public class GamePollingBackgroundService : BackgroundService
     }
 
     /// <summary>
-    /// Checks for live games for all teams that have enabled webhook rules.
+    /// Checks for live games for all teams that have webhook rules. Teams whose rules are all disabled
+    /// are followed too, so that re-enabling one mid-game does not fire everything it missed.
     /// Uses the scoreboard API which is not cached to get real-time game states.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
@@ -213,8 +207,7 @@ public class GamePollingBackgroundService : BackgroundService
         var webhookRuleService = scope.ServiceProvider.GetRequiredService<IWebhookRuleService>();
         var nhlApiClient = scope.ServiceProvider.GetRequiredService<INhlApiClient>();
 
-        // Get all teams that have enabled webhook rules
-        var teamsWithWebhooks = await webhookRuleService.GetTeamsWithEnabledRulesAsync(cancellationToken);
+        var teamsWithWebhooks = await webhookRuleService.GetTeamsWithRulesAsync(cancellationToken);
         if (teamsWithWebhooks.Count == 0)
         {
             _webhookTeamLiveGames.Clear();
@@ -238,9 +231,11 @@ public class GamePollingBackgroundService : BackgroundService
         // Check all games in the scoreboard for live games involving webhook teams
         foreach (var game in scoreboard.Games)
         {
-            if (game.GameState is not ("LIVE" or "CRIT")) continue;
+            // A game already being followed stays until PollWebhookTeamGamesAsync has handled its final result
+            var isLive = game.GameState is "LIVE" or "CRIT" or "OVER";
+            if (!isLive && !_webhookTeamLiveGames.ContainsValue(game.Id)) continue;
 
-            // Check if home or away team has webhooks enabled
+            // Check if home or away team has webhook rules
             var homeAbbrev = game.HomeTeam?.Abbrev;
             var awayAbbrev = game.AwayTeam?.Abbrev;
 
@@ -278,6 +273,49 @@ public class GamePollingBackgroundService : BackgroundService
     }
 
     /// <summary>
+    /// Sends the "game starting soon" webhooks for games that are about to start.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    private async Task SendPreGameRemindersAsync(CancellationToken cancellationToken)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var webhookRuleService = scope.ServiceProvider.GetRequiredService<IWebhookRuleService>();
+        var nhlApiClient = scope.ServiceProvider.GetRequiredService<INhlApiClient>();
+        var eventProcessingService = scope.ServiceProvider.GetRequiredService<IEventProcessingService>();
+
+        var teams = await webhookRuleService.GetTeamsWithRulesAsync(cancellationToken);
+        if (teams.Count == 0)
+        {
+            return;
+        }
+
+        // The schedule is cached for hours, so today's scoreboard wins on start time and postponements
+        var scoreboard = await nhlApiClient.GetScoreboardAsync(cancellationToken);
+        var now = DateTime.UtcNow;
+
+        foreach (var team in teams)
+        {
+            var schedule = await nhlApiClient.GetSeasonScheduleAsync(team, nhlApiClient.GetCurrentSeason(), cancellationToken);
+
+            foreach (var game in schedule?.Games ?? [])
+            {
+                var today = scoreboard?.Games?.FirstOrDefault(g => g.Id == game.Id);
+                var startTime = today?.StartTimeUtc ?? game.StartTimeUtc;
+                var isOnTime = (today?.GameScheduleState ?? game.GameScheduleState) is "OK" or "";
+
+                if (isOnTime
+                    && (today?.GameState ?? game.GameState) is "FUT" or "PRE"
+                    && startTime > now
+                    && startTime <= now.AddMinutes(_webhookOptions.PreGameReminderMinutes))
+                {
+                    await eventProcessingService.ProcessGameStartingSoonAsync(
+                        game.Id, team, game.HomeTeam.Abbrev, game.AwayTeam.Abbrev, cancellationToken);
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Polls all webhook team live games for event processing.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
@@ -310,16 +348,6 @@ public class GamePollingBackgroundService : BackgroundService
                 var landing = landingTask.Result;
                 var playByPlay = playByPlayTask.Result;
 
-                // Check if game has ended
-                if (landing?.GameState == "OFF" || landing?.GameState == "FINAL")
-                {
-                    _logger.LogInformation(
-                        "Game {GameId} for team {Team} has ended - stopping webhook polling",
-                        gameId, teamAbbrev);
-                    teamsToRemove.Add(teamAbbrev);
-                    continue;
-                }
-
                 // Process events for webhooks
                 if (landing != null && playByPlay != null)
                 {
@@ -331,6 +359,15 @@ public class GamePollingBackgroundService : BackgroundService
                         _logger.LogDebug(
                             "Webhook polling: Processed {Count} events for game {GameId} (team {Team})",
                             eventsProcessed, gameId, teamAbbrev);
+                    }
+
+                    // Stop only after the final events (game end, win/loss) have been processed
+                    if (landing.GameState is "OFF" or "FINAL")
+                    {
+                        _logger.LogInformation(
+                            "Game {GameId} for team {Team} has ended - stopping webhook polling",
+                            gameId, teamAbbrev);
+                        teamsToRemove.Add(teamAbbrev);
                     }
                 }
             }

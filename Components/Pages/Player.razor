@@ -511,5 +511,5 @@
 
     private static string FormatPlusMinus(int pm) => pm > 0 ? $"+{pm}" : pm.ToString();
     private static string GetPlusMinusClass(int pm) => pm switch { > 0 => "stat-positive", < 0 => "stat-negative", _ => "" };
-    private static string FormatSavePct(double? pct) => pct.HasValue ? $".{(pct.Value * 1000):000}" : "-";
+    private static string FormatSavePct(double? pct) => pct.HasValue ? pct.Value.ToString("0.000").TrimStart('0') : "-";
 }

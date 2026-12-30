@@ -107,11 +107,10 @@ public class WebhookRuleService : IWebhookRuleService
     }
 
     /// <inheritdoc />
-    public async Task<List<string>> GetTeamsWithEnabledRulesAsync(CancellationToken cancellationToken = default)
+    public async Task<List<string>> GetTeamsWithRulesAsync(CancellationToken cancellationToken = default)
     {
         await using var context = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
         return await context.WebhookRules
-            .Where(r => r.IsEnabled)
             .Select(r => r.TeamAbbrev)
             .Distinct()
             .ToListAsync(cancellationToken);
@@ -176,5 +175,49 @@ public class WebhookRuleService : IWebhookRuleService
         }
 
         return deletedCount;
+    }
+
+    /// <inheritdoc />
+    public async Task<WebhookPause?> GetPauseAsync(string teamAbbrev, CancellationToken cancellationToken = default)
+    {
+        await using var context = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
+        return await context.WebhookPauses.FindAsync(new object[] { teamAbbrev }, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task PauseAsync(string teamAbbrev, int? gameId, CancellationToken cancellationToken = default)
+    {
+        await using var context = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
+        var pause = await context.WebhookPauses.FindAsync(new object[] { teamAbbrev }, cancellationToken);
+        if (pause == null)
+        {
+            pause = new WebhookPause { TeamAbbrev = teamAbbrev };
+            context.WebhookPauses.Add(pause);
+        }
+
+        pause.GameId = gameId;
+        pause.PausedAt = DateTime.UtcNow;
+        await context.SaveChangesAsync(cancellationToken);
+
+        _logger.LogInformation("Paused {Team} webhooks {Scope}", teamAbbrev,
+            gameId.HasValue ? $"for game {gameId}" : "until resumed");
+    }
+
+    /// <inheritdoc />
+    public async Task ResumeAsync(string teamAbbrev, CancellationToken cancellationToken = default)
+    {
+        await using var context = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
+        await context.WebhookPauses.Where(p => p.TeamAbbrev == teamAbbrev).ExecuteDeleteAsync(cancellationToken);
+        _logger.LogInformation("Resumed {Team} webhooks", teamAbbrev);
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> CanFireAsync(int ruleId, int gameId, CancellationToken cancellationToken = default)
+    {
+        await using var context = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
+        return await context.WebhookRules.AnyAsync(
+            r => r.Id == ruleId && r.IsEnabled
+                && !context.WebhookPauses.Any(p => p.TeamAbbrev == r.TeamAbbrev && (p.GameId == null || p.GameId == gameId)),
+            cancellationToken);
     }
 }

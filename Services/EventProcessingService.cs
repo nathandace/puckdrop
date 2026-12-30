@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using PuckDrop.Data;
+using PuckDrop.Helpers;
 using PuckDrop.Models.Api;
 using PuckDrop.Models.Domain;
 using PuckDrop.Models.Webhooks;
@@ -47,6 +48,21 @@ public class EventProcessingService : IEventProcessingService
         _logger = logger;
     }
 
+    /// <summary>
+    /// Start of the ID that records a sent pre-game reminder.
+    /// </summary>
+    private const string StartingSoonPrefix = "starting_soon_";
+
+    /// <summary>
+    /// Something that happened in a game and may trigger webhooks.
+    /// </summary>
+    /// <param name="Id">Identifier that is stable across polls, used to fire each event once.</param>
+    /// <param name="Type">The event type.</param>
+    /// <param name="Teams">The teams whose rules should fire.</param>
+    /// <param name="CreatePayload">Builds the payload for one of those teams.</param>
+    private record GameEvent(
+        string Id, WebhookEventType Type, string[] Teams, Func<string, WebhookPayload> CreatePayload);
+
     /// <inheritdoc />
     public async Task<int> ProcessGameEventsAsync(
         int gameId,
@@ -59,111 +75,205 @@ public class EventProcessingService : IEventProcessingService
             return 0;
         }
 
+        var isFinished = landing.GameState is "OVER" or "FINAL" or "OFF";
+        if (isFinished && landing.StartTimeUtc < DateTime.UtcNow.AddDays(-1))
+        {
+            // Someone is looking at an old game. Its processed events may already be cleaned up,
+            // so handling it here would fire every webhook again.
+            return 0;
+        }
+
         // Pre-fetch all processed events for this game in a single query
-        var allProcessedEventIds = await GetProcessedEventIdsAsync(gameId, cancellationToken);
+        var processedIds = await GetProcessedEventIdsAsync(gameId, cancellationToken);
+        var newEvents = GetGameEvents(playByPlay, landing)
+            .Where(e => !processedIds.Contains(e.Id))
+            .ToList();
+
+        if (newEvents.Count == 0)
+        {
+            return 0;
+        }
+
+        // First sight of a game that is already well underway: take what has happened as read
+        // rather than firing it all at once.
+        if (!processedIds.Any(id => !id.StartsWith(StartingSoonPrefix)) && (isFinished || landing.PeriodDescriptor?.Number > 1))
+        {
+            _logger.LogInformation(
+                "Game {GameId} was first seen in progress - skipping {Count} earlier events", gameId, newEvents.Count);
+            await BatchMarkEventsProcessedAsync(
+                gameId, newEvents.Select(e => (e.Id, e.Type)).DistinctBy(e => e.Id).ToList(), cancellationToken);
+            return 0;
+        }
 
         // Pre-fetch all enabled rules for both teams (single query per team)
-        var homeRulesByType = await _webhookRuleService.GetAllEnabledRulesForTeamAsync(
-            landing.HomeTeam.Abbrev, cancellationToken);
-        var awayRulesByType = await _webhookRuleService.GetAllEnabledRulesForTeamAsync(
-            landing.AwayTeam.Abbrev, cancellationToken);
+        var rulesByTeam = new Dictionary<string, Dictionary<WebhookEventType, List<WebhookRule>>>();
+        foreach (var team in new[] { landing.HomeTeam.Abbrev, landing.AwayTeam.Abbrev })
+        {
+            rulesByTeam[team] = await _webhookRuleService.GetAllEnabledRulesForTeamAsync(team, cancellationToken);
+        }
 
-        var processedCount = 0;
-        var eventsToMark = new List<(string EventId, WebhookEventType EventType)>();
+        await BatchMarkEventsProcessedAsync(
+            gameId, newEvents.Select(e => (e.Id, e.Type)).DistinctBy(e => e.Id).ToList(), cancellationToken);
+
+        foreach (var gameEvent in newEvents)
+        {
+            foreach (var team in gameEvent.Teams)
+            {
+                if (!rulesByTeam.TryGetValue(team, out var teamRules)
+                    || !teamRules.TryGetValue(gameEvent.Type, out var rules))
+                {
+                    continue;
+                }
+
+                var payload = gameEvent.CreatePayload(team);
+                foreach (var rule in rules)
+                {
+                    // Not awaited: a rule's delay or retries must not hold up other webhooks or the next poll
+                    _ = SendAsync(rule, payload, gameEvent.Type, gameId, cancellationToken);
+                }
+            }
+        }
+
+        return newEvents.Count;
+    }
+
+    /// <inheritdoc />
+    public async Task ProcessGameStartingSoonAsync(
+        int gameId, string team, string homeTeam, string awayTeam, CancellationToken cancellationToken = default)
+    {
+        var rules = await _webhookRuleService.GetEnabledRulesForEventAsync(
+            WebhookEventType.GameStartingSoon, team, cancellationToken);
+        var eventId = StartingSoonPrefix + team;
+
+        if (rules.Count == 0 || (await GetProcessedEventIdsAsync(gameId, cancellationToken)).Contains(eventId))
+        {
+            return;
+        }
+
+        await BatchMarkEventsProcessedAsync(gameId, [(eventId, WebhookEventType.GameStartingSoon)], cancellationToken);
+
+        var payload = new WebhookPayload
+        {
+            EventType = WebhookEventType.GameStartingSoon.ToString(),
+            Timestamp = DateTime.UtcNow,
+            GameId = gameId,
+            Period = 1,
+            TimeInPeriod = "20:00",
+            HomeTeam = homeTeam,
+            AwayTeam = awayTeam,
+            Details = new WebhookEventDetails { Team = team }
+        };
+
+        foreach (var rule in rules)
+        {
+            _ = SendAsync(rule, payload, WebhookEventType.GameStartingSoon, gameId, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Sends one webhook, so that a failure does not stop the others.
+    /// </summary>
+    private async Task SendAsync(
+        WebhookRule rule, WebhookPayload payload, WebhookEventType eventType, int gameId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (await _webhookDispatchService.SendWebhookAsync(rule, payload, cancellationToken))
+            {
+                _logger.LogInformation(
+                    "Webhook sent for {EventType} in game {GameId} to {RuleName}",
+                    eventType, gameId, rule.Name ?? $"{rule.TeamAbbrev} webhook");
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The app is shutting down
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to send webhook for {EventType} in game {GameId}", eventType, gameId);
+        }
+    }
+
+    /// <summary>
+    /// Lists everything that has happened in the game so far that a webhook can be triggered by.
+    /// </summary>
+    private static IEnumerable<GameEvent> GetGameEvents(PlayByPlayResponse playByPlay, GameLandingResponse landing)
+    {
+        var home = landing.HomeTeam.Abbrev;
+        var away = landing.AwayTeam.Abbrev;
+        string[] bothTeams = [home, away];
+
+        var changesByPlay = StrengthTracker.GetChanges(playByPlay.Plays).ToLookup(c => c.Play);
 
         foreach (var play in playByPlay.Plays)
         {
-            var webhookEventType = MapPlayToEventType(play);
-            if (webhookEventType == null)
+            if (MapPlayToEventType(play) is { } eventType)
             {
-                continue;
+                // Goals and penalties belong to one team; period and game events go to both
+                var owner = eventType is WebhookEventType.GoalScored or WebhookEventType.PenaltyCommitted
+                    ? GetTeamAbbrevFromId(play.Details?.EventOwnerTeamId, playByPlay)
+                    : null;
+
+                yield return new GameEvent(
+                    $"{play.EventId}_{play.TypeCode}",
+                    eventType,
+                    owner != null ? [owner] : bothTeams,
+                    _ => CreatePayload(eventType, play, playByPlay, landing));
             }
 
-            var eventId = $"{play.EventId}_{play.TypeCode}";
-
-            // Check against pre-fetched set instead of database query
-            if (allProcessedEventIds.Contains(eventId))
+            foreach (var change in changesByPlay[play])
             {
-                continue;
-            }
-
-            // Track event for batch marking
-            eventsToMark.Add((eventId, webhookEventType.Value));
-
-            // For team-specific events (goals, penalties), only fire for the team that owns the event
-            var eventOwnerTeamAbbrev = play.Details?.EventOwnerTeamId != null
-                ? GetTeamAbbrevFromId(play.Details.EventOwnerTeamId, playByPlay)
-                : null;
-
-            // Get rules from pre-fetched dictionaries
-            var enabledRules = new List<WebhookRule>();
-
-            // For GoalScored and PenaltyCommitted, only get rules for the team that owns the event
-            if (webhookEventType.Value is WebhookEventType.GoalScored or WebhookEventType.PenaltyCommitted
-                && eventOwnerTeamAbbrev != null)
-            {
-                if (eventOwnerTeamAbbrev == landing.HomeTeam.Abbrev
-                    && homeRulesByType.TryGetValue(webhookEventType.Value, out var homeRules))
-                {
-                    enabledRules.AddRange(homeRules);
-                }
-                else if (eventOwnerTeamAbbrev == landing.AwayTeam.Abbrev
-                    && awayRulesByType.TryGetValue(webhookEventType.Value, out var awayRules))
-                {
-                    enabledRules.AddRange(awayRules);
-                }
-            }
-            else
-            {
-                // For other events (period start/end, game start/end), fire for both teams
-                if (homeRulesByType.TryGetValue(webhookEventType.Value, out var homeRules))
-                {
-                    enabledRules.AddRange(homeRules);
-                }
-                if (awayRulesByType.TryGetValue(webhookEventType.Value, out var awayRules))
-                {
-                    enabledRules.AddRange(awayRules);
-                }
-            }
-
-            // Send standard webhooks
-            if (enabledRules.Count > 0)
-            {
-                var payload = CreatePayload(webhookEventType.Value, play, playByPlay, landing);
-
-                foreach (var rule in enabledRules)
-                {
-                    try
+                yield return new GameEvent(
+                    $"{change.Type}_{(change.IsHome ? home : away)}_{change.Ordinal}",
+                    change.Type,
+                    [change.IsHome ? home : away],
+                    team =>
                     {
-                        var success = await _webhookDispatchService.SendWebhookAsync(rule, payload, cancellationToken);
-                        if (success)
-                        {
-                            _logger.LogInformation(
-                                "Webhook sent for {EventType} in game {GameId} to {RuleName}",
-                                webhookEventType.Value, gameId, rule.Name ?? $"{rule.TeamAbbrev} webhook");
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex,
-                            "Failed to send webhook for {EventType} in game {GameId}",
-                            webhookEventType.Value, gameId);
-                    }
-                }
+                        var payload = CreateTeamPayload(change.Type, landing, team);
+                        payload.Period = change.Play.PeriodDescriptor.Number;
+                        payload.TimeInPeriod = change.Play.TimeInPeriod;
+                        payload.Details!.Strength = change.Strength;
+                        return payload;
+                    });
             }
-
-            processedCount++;
         }
 
-        // Batch mark all processed events
-        if (eventsToMark.Count > 0)
+        if (landing.GameState is "LIVE" or "CRIT")
         {
-            await BatchMarkEventsProcessedAsync(gameId, eventsToMark, cancellationToken);
+            if (landing.PeriodDescriptor?.PeriodType == "OT")
+            {
+                yield return new GameEvent(
+                    $"ot_start_{landing.PeriodDescriptor.Number}", WebhookEventType.OvertimeStart, bothTeams,
+                    team => CreateTeamPayload(WebhookEventType.OvertimeStart, landing, team));
+            }
+            else if (landing.PeriodDescriptor?.PeriodType == "SO")
+            {
+                yield return new GameEvent(
+                    "so_start", WebhookEventType.ShootoutStart, bothTeams,
+                    team => CreateTeamPayload(WebhookEventType.ShootoutStart, landing, team));
+            }
         }
+        else if (landing.GameState is "FINAL" or "OFF")
+        {
+            var homeWon = landing.HomeTeam.Score > landing.AwayTeam.Score;
+            yield return new GameEvent(
+                "game_result", WebhookEventType.TeamWin, [homeWon ? home : away],
+                team => CreateTeamPayload(WebhookEventType.TeamWin, landing, team));
+            yield return new GameEvent(
+                "game_result", WebhookEventType.TeamLoss, [homeWon ? away : home],
+                team => CreateTeamPayload(WebhookEventType.TeamLoss, landing, team));
+        }
+    }
 
-        await ProcessGameStateEventsAsync(gameId, landing, cancellationToken);
-
-        return processedCount;
+    /// <summary>
+    /// Creates a payload that only names the team it is about.
+    /// </summary>
+    private static WebhookPayload CreateTeamPayload(WebhookEventType eventType, GameLandingResponse landing, string team)
+    {
+        var payload = CreateBasePayload(eventType, landing);
+        payload.Details = new WebhookEventDetails { Team = team };
+        return payload;
     }
 
     /// <summary>
@@ -240,301 +350,6 @@ public class EventProcessingService : IEventProcessingService
     }
 
     /// <summary>
-    /// Processes game state events like power plays, goalie pulls, overtime/shootout starts, and game results.
-    /// </summary>
-    /// <param name="gameId">The game ID.</param>
-    /// <param name="landing">The game landing response.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    private async Task ProcessGameStateEventsAsync(
-        int gameId,
-        GameLandingResponse landing,
-        CancellationToken cancellationToken)
-    {
-        // Process power play and goalie pull events
-        if (landing.Situation != null)
-        {
-            var situationCode = landing.Situation.SituationCode;
-            if (!string.IsNullOrEmpty(situationCode) && situationCode.Length >= 4)
-            {
-                var homeStrength = landing.Situation.HomeTeam?.Strength ?? 5;
-                var awayStrength = landing.Situation.AwayTeam?.Strength ?? 5;
-
-                // Check if goalies are pulled (position 0 = home goalie, position 3 = away goalie)
-                var homeGoaliePulled = situationCode[0] == '0';
-                var awayGoaliePulled = situationCode[3] == '0';
-
-                // Only trigger power play if it's a real power play (man advantage due to penalty),
-                // not just extra attacker from pulled goalie.
-                // A real power play means the team with more skaters has their goalie IN net.
-                if (homeStrength > awayStrength && !homeGoaliePulled)
-                {
-                    // Home team has more skaters and their goalie is in - real power play
-                    await ProcessPowerPlayEventAsync(gameId, landing, landing.HomeTeam.Abbrev,
-                        $"{homeStrength}v{awayStrength}", cancellationToken);
-                }
-                else if (awayStrength > homeStrength && !awayGoaliePulled)
-                {
-                    // Away team has more skaters and their goalie is in - real power play
-                    await ProcessPowerPlayEventAsync(gameId, landing, landing.AwayTeam.Abbrev,
-                        $"{awayStrength}v{homeStrength}", cancellationToken);
-                }
-
-                // Process goalie pulled events
-                if (homeGoaliePulled)
-                {
-                    await ProcessGoaliePulledEventAsync(gameId, landing, landing.HomeTeam.Abbrev, cancellationToken);
-                }
-
-                if (awayGoaliePulled)
-                {
-                    await ProcessGoaliePulledEventAsync(gameId, landing, landing.AwayTeam.Abbrev, cancellationToken);
-                }
-            }
-        }
-
-        // Process overtime start
-        if (landing.PeriodDescriptor?.PeriodType == "OT" && landing.GameState is "LIVE" or "CRIT")
-        {
-            await ProcessOvertimeStartEventAsync(gameId, landing, cancellationToken);
-        }
-
-        // Process shootout start
-        if (landing.PeriodDescriptor?.PeriodType == "SO" && landing.GameState is "LIVE" or "CRIT")
-        {
-            await ProcessShootoutStartEventAsync(gameId, landing, cancellationToken);
-        }
-
-        // Process game end with win/loss results
-        if (landing.GameState is "FINAL" or "OFF")
-        {
-            await ProcessGameResultEventsAsync(gameId, landing, cancellationToken);
-        }
-    }
-
-    /// <summary>
-    /// Processes overtime start event.
-    /// </summary>
-    private async Task ProcessOvertimeStartEventAsync(
-        int gameId,
-        GameLandingResponse landing,
-        CancellationToken cancellationToken)
-    {
-        var periodNumber = landing.PeriodDescriptor?.Number ?? 4;
-        var eventId = $"ot_start_{periodNumber}";
-
-        if (await IsEventProcessedAsync(gameId, eventId, cancellationToken))
-        {
-            return;
-        }
-
-        // Send to both teams
-        var teams = new[] { landing.HomeTeam.Abbrev, landing.AwayTeam.Abbrev };
-        foreach (var teamAbbrev in teams)
-        {
-            var rules = await _webhookRuleService.GetEnabledRulesForEventAsync(
-                WebhookEventType.OvertimeStart, teamAbbrev, cancellationToken);
-
-            if (rules.Count > 0)
-            {
-                var payload = CreateBasePayload(WebhookEventType.OvertimeStart, landing);
-                payload.Details = new WebhookEventDetails
-                {
-                    Team = teamAbbrev
-                };
-
-                foreach (var rule in rules)
-                {
-                    await _webhookDispatchService.SendWebhookAsync(rule, payload, cancellationToken);
-                }
-            }
-        }
-
-        await MarkEventProcessedAsync(gameId, eventId, WebhookEventType.OvertimeStart, cancellationToken);
-    }
-
-    /// <summary>
-    /// Processes shootout start event.
-    /// </summary>
-    private async Task ProcessShootoutStartEventAsync(
-        int gameId,
-        GameLandingResponse landing,
-        CancellationToken cancellationToken)
-    {
-        var eventId = "so_start";
-
-        if (await IsEventProcessedAsync(gameId, eventId, cancellationToken))
-        {
-            return;
-        }
-
-        // Send to both teams
-        var teams = new[] { landing.HomeTeam.Abbrev, landing.AwayTeam.Abbrev };
-        foreach (var teamAbbrev in teams)
-        {
-            var rules = await _webhookRuleService.GetEnabledRulesForEventAsync(
-                WebhookEventType.ShootoutStart, teamAbbrev, cancellationToken);
-
-            if (rules.Count > 0)
-            {
-                var payload = CreateBasePayload(WebhookEventType.ShootoutStart, landing);
-                payload.Details = new WebhookEventDetails
-                {
-                    Team = teamAbbrev
-                };
-
-                foreach (var rule in rules)
-                {
-                    await _webhookDispatchService.SendWebhookAsync(rule, payload, cancellationToken);
-                }
-            }
-        }
-
-        await MarkEventProcessedAsync(gameId, eventId, WebhookEventType.ShootoutStart, cancellationToken);
-    }
-
-    /// <summary>
-    /// Processes game result events (TeamWin/TeamLoss) for a completed game.
-    /// </summary>
-    private async Task ProcessGameResultEventsAsync(
-        int gameId,
-        GameLandingResponse landing,
-        CancellationToken cancellationToken)
-    {
-        var eventId = "game_result";
-
-        if (await IsEventProcessedAsync(gameId, eventId, cancellationToken))
-        {
-            return;
-        }
-
-        var homeWon = landing.HomeTeam.Score > landing.AwayTeam.Score;
-        var awayWon = landing.AwayTeam.Score > landing.HomeTeam.Score;
-
-        // Process winner
-        var winningTeam = homeWon ? landing.HomeTeam.Abbrev : landing.AwayTeam.Abbrev;
-        var losingTeam = homeWon ? landing.AwayTeam.Abbrev : landing.HomeTeam.Abbrev;
-
-        // Send TeamWin webhook
-        var winRules = await _webhookRuleService.GetEnabledRulesForEventAsync(
-            WebhookEventType.TeamWin, winningTeam, cancellationToken);
-
-        if (winRules.Count > 0)
-        {
-            var payload = CreateBasePayload(WebhookEventType.TeamWin, landing);
-            payload.Details = new WebhookEventDetails
-            {
-                Team = winningTeam
-            };
-
-            foreach (var rule in winRules)
-            {
-                await _webhookDispatchService.SendWebhookAsync(rule, payload, cancellationToken);
-            }
-        }
-
-        // Send TeamLoss webhook
-        var lossRules = await _webhookRuleService.GetEnabledRulesForEventAsync(
-            WebhookEventType.TeamLoss, losingTeam, cancellationToken);
-
-        if (lossRules.Count > 0)
-        {
-            var payload = CreateBasePayload(WebhookEventType.TeamLoss, landing);
-            payload.Details = new WebhookEventDetails
-            {
-                Team = losingTeam
-            };
-
-            foreach (var rule in lossRules)
-            {
-                await _webhookDispatchService.SendWebhookAsync(rule, payload, cancellationToken);
-            }
-        }
-
-        await MarkEventProcessedAsync(gameId, eventId, WebhookEventType.GameEnd, cancellationToken);
-    }
-
-    /// <summary>
-    /// Processes a power play event.
-    /// </summary>
-    private async Task ProcessPowerPlayEventAsync(
-        int gameId,
-        GameLandingResponse landing,
-        string teamAbbrev,
-        string strength,
-        CancellationToken cancellationToken)
-    {
-        // Use situation code + period + team as the stable event ID
-        // The situation code (e.g., "1551") uniquely identifies this power play scenario
-        // TimeRemaining was causing duplicate events since it changes every poll
-        var situationCode = landing.Situation?.SituationCode ?? "unknown";
-        var eventId = $"pp_{teamAbbrev}_{landing.PeriodDescriptor?.Number}_{situationCode}_{strength}";
-
-        if (await IsEventProcessedAsync(gameId, eventId, cancellationToken))
-        {
-            return;
-        }
-
-        var rules = await _webhookRuleService.GetEnabledRulesForEventAsync(
-            WebhookEventType.PowerPlayStart, teamAbbrev, cancellationToken);
-
-        if (rules.Count > 0)
-        {
-            var payload = CreateBasePayload(WebhookEventType.PowerPlayStart, landing);
-            payload.Details = new WebhookEventDetails
-            {
-                Team = teamAbbrev,
-                Strength = strength
-            };
-
-            foreach (var rule in rules)
-            {
-                await _webhookDispatchService.SendWebhookAsync(rule, payload, cancellationToken);
-            }
-        }
-
-        await MarkEventProcessedAsync(gameId, eventId, WebhookEventType.PowerPlayStart, cancellationToken);
-    }
-
-    /// <summary>
-    /// Processes a goalie pulled event.
-    /// </summary>
-    private async Task ProcessGoaliePulledEventAsync(
-        int gameId,
-        GameLandingResponse landing,
-        string teamAbbrev,
-        CancellationToken cancellationToken)
-    {
-        // Include situation code to allow for multiple goalie pulls in the same period
-        // (e.g., pulled, goal scored against, goalie back in, pulled again later)
-        var situationCode = landing.Situation?.SituationCode ?? "unknown";
-        var eventId = $"goalie_pulled_{teamAbbrev}_{landing.PeriodDescriptor?.Number}_{situationCode}";
-
-        if (await IsEventProcessedAsync(gameId, eventId, cancellationToken))
-        {
-            return;
-        }
-
-        var rules = await _webhookRuleService.GetEnabledRulesForEventAsync(
-            WebhookEventType.GoaliePulled, teamAbbrev, cancellationToken);
-
-        if (rules.Count > 0)
-        {
-            var payload = CreateBasePayload(WebhookEventType.GoaliePulled, landing);
-            payload.Details = new WebhookEventDetails
-            {
-                Team = teamAbbrev
-            };
-
-            foreach (var rule in rules)
-            {
-                await _webhookDispatchService.SendWebhookAsync(rule, payload, cancellationToken);
-            }
-        }
-
-        await MarkEventProcessedAsync(gameId, eventId, WebhookEventType.GoaliePulled, cancellationToken);
-    }
-
-    /// <summary>
     /// Maps a play to a webhook event type.
     /// </summary>
     /// <param name="play">The play.</param>
@@ -577,6 +392,7 @@ public class EventProcessingService : IEventProcessingService
             if (eventType == WebhookEventType.GoalScored)
             {
                 payload.Details.Player = GetPlayerName(play.Details.ScoringPlayerId, playByPlay);
+                payload.Details.JerseyNumber = GetJerseyNumber(play.Details.ScoringPlayerId, playByPlay);
                 if (play.Details.Assist1PlayerId.HasValue)
                 {
                     payload.Details.Assists = new List<string>();
@@ -609,6 +425,7 @@ public class EventProcessingService : IEventProcessingService
             else if (eventType == WebhookEventType.PenaltyCommitted)
             {
                 payload.Details.Player = GetPlayerName(play.Details.CommittedByPlayerId, playByPlay);
+                payload.Details.JerseyNumber = GetJerseyNumber(play.Details.CommittedByPlayerId, playByPlay);
                 payload.Details.PenaltyType = play.Details.DescKey;
                 payload.Details.PenaltyMinutes = play.Details.Duration;
             }
@@ -679,49 +496,10 @@ public class EventProcessingService : IEventProcessingService
     }
 
     /// <summary>
-    /// Checks if an event has already been processed.
+    /// Gets a player's jersey number from a player ID.
     /// </summary>
-    private async Task<bool> IsEventProcessedAsync(int gameId, string eventId, CancellationToken cancellationToken)
+    private static int? GetJerseyNumber(int? playerId, PlayByPlayResponse playByPlay)
     {
-        await using var context = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
-        return await context.ProcessedEvents
-            .AnyAsync(e => e.GameId == gameId && e.EventId == eventId, cancellationToken);
-    }
-
-    /// <summary>
-    /// Marks an event as processed.
-    /// </summary>
-    private async Task MarkEventProcessedAsync(
-        int gameId,
-        string eventId,
-        WebhookEventType eventType,
-        CancellationToken cancellationToken)
-    {
-        await using var context = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
-
-        var exists = await context.ProcessedEvents
-            .AnyAsync(e => e.GameId == gameId && e.EventId == eventId, cancellationToken);
-
-        if (exists)
-        {
-            return;
-        }
-
-        context.ProcessedEvents.Add(new ProcessedEvent
-        {
-            GameId = gameId,
-            EventId = eventId,
-            EventType = eventType,
-            ProcessedAt = DateTime.UtcNow
-        });
-
-        try
-        {
-            await context.SaveChangesAsync(cancellationToken);
-        }
-        catch (DbUpdateException)
-        {
-            _logger.LogDebug("Event {EventId} for game {GameId} already processed (race condition)", eventId, gameId);
-        }
+        return playByPlay.RosterSpots?.FirstOrDefault(p => p.PlayerId == playerId)?.SweaterNumber;
     }
 }

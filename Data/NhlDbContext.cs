@@ -37,6 +37,11 @@ public class NhlDbContext : DbContext
     public DbSet<WebhookLog> WebhookLogs { get; set; }
 
     /// <summary>
+    /// Gets or sets the teams whose webhooks are paused.
+    /// </summary>
+    public DbSet<WebhookPause> WebhookPauses { get; set; }
+
+    /// <summary>
     /// Configures the entity models and relationships.
     /// </summary>
     /// <param name="modelBuilder">The model builder instance.</param>
@@ -96,6 +101,12 @@ public class NhlDbContext : DbContext
             // Index for querying by rule and cleanup by date
             entity.HasIndex(e => e.WebhookRuleId);
             entity.HasIndex(e => e.TriggeredAt);
+        });
+
+        modelBuilder.Entity<WebhookPause>(entity =>
+        {
+            entity.HasKey(e => e.TeamAbbrev);
+            entity.Property(e => e.TeamAbbrev).HasMaxLength(10);
         });
     }
 }

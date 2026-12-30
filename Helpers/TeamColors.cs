@@ -53,8 +53,8 @@ public static class TeamColors
             // Anaheim Ducks - Orange, Gold, Black
             "ANA" => [new(252, 76, 2), new(177, 152, 113), new(0, 0, 0)],
 
-            // Arizona Coyotes (Utah Hockey Club) - Brick Red, Sand, Black
-            "ARI" or "UTA" => [new(140, 38, 51), new(226, 214, 181), new(0, 0, 0)],
+            // Utah Mammoth - Mountain Blue, Black, White
+            "UTA" => [new(105, 179, 231), new(0, 0, 0), new(255, 255, 255)],
 
             // Boston Bruins - Gold, Black, White
             "BOS" => [new(252, 181, 20), new(0, 0, 0), new(255, 255, 255)],

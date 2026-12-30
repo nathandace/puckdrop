@@ -147,15 +147,13 @@
     /// <returns>Overtime indicator string.</returns>
     private string GetOvertimeIndicator()
     {
-        if (GameOutcome == null)
-        {
-            return "";
-        }
-        if (GameOutcome.LastPeriodType == "OT")
+        // The game landing response has no outcome, but its period is the last one played
+        var lastPeriodType = GameOutcome?.LastPeriodType ?? PeriodDescriptor?.PeriodType;
+        if (lastPeriodType == "OT")
         {
             return "/OT";
         }
-        if (GameOutcome.LastPeriodType == "SO")
+        if (lastPeriodType == "SO")
         {
             return "/SO";
         }

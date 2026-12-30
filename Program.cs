@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using PuckDrop.Api;
 using PuckDrop.Configuration;
 using PuckDrop.Data;
 using PuckDrop.Components;
@@ -19,6 +20,8 @@ builder.Services.AddDbContextFactory<NhlDbContext>(options =>
     options.UseSqlite(connectionString));
 
 // Get NHL API options for HTTP client configuration
+builder.Services.Configure<NhlApiOptions>(builder.Configuration.GetSection(NhlApiOptions.SectionName));
+builder.Services.Configure<WebhookOptions>(builder.Configuration.GetSection(WebhookOptions.SectionName));
 var nhlApiOptions = builder.Configuration.GetSection(NhlApiOptions.SectionName).Get<NhlApiOptions>() ?? new NhlApiOptions();
 
 // Add HTTP client for NHL API with retry handling
@@ -55,6 +58,17 @@ builder.Services.AddHostedService<GamePollingBackgroundService>();
 
 var app = builder.Build();
 
+// Allow embedding in iframes (for Home Assistant dashboard)
+app.Use(async (context, next) =>
+{
+    // Remove X-Frame-Options to allow iframe embedding
+    context.Response.Headers.Remove("X-Frame-Options");
+    // Set Content-Security-Policy to allow framing from any origin
+    // For more security, replace * with your Home Assistant URL
+    context.Response.Headers["Content-Security-Policy"] = "frame-ancestors *";
+    await next();
+});
+
 // Apply database migrations
 using (var scope = app.Services.CreateScope())
 {
@@ -76,6 +90,7 @@ app.UseHttpsRedirection();
 app.UseAntiforgery();
 
 app.MapStaticAssets();
+app.MapHomeAssistantApi();
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode();
 

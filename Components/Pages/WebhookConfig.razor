@@ -4,6 +4,7 @@
 @inject IWebhookRuleService WebhookRuleService
 @inject IWebhookDispatchService WebhookDispatchService
 @inject ITeamService TeamService
+@inject INhlApiClient NhlApiClient
 @inject IWebhookNotificationService WebhookNotificationService
 @implements IDisposable
 @rendermode InteractiveServer
@@ -25,6 +26,14 @@
     }
     else
     {
+        @foreach (var (team, description) in _pauses)
+        {
+            <div class="card d-flex justify-content-between align-items-center" role="status" style="margin-bottom: var(--spacing-md);">
+                <span>@team webhooks are paused @description</span>
+                <button class="btn btn-primary btn-sm" @onclick="() => ResumeAsync(team)">Resume</button>
+            </div>
+        }
+
         <div class="webhooks-content">
             <div class="rules-section">
                 <div class="section-header">
@@ -409,6 +418,7 @@
 
 @code {
     private List<WebhookRule> _rules = new();
+    private List<(string Team, string Description)> _pauses = new();
     private List<NhlTeamInfo> _allTeams = new();
     private bool _isLoading = true;
     private bool _showModal;
@@ -494,11 +504,48 @@
         {
             _allTeams = await TeamService.GetAllTeamsAsync();
             _rules = await WebhookRuleService.GetAllRulesAsync();
+            await LoadPausesAsync();
         }
         finally
         {
             _isLoading = false;
         }
+    }
+
+    /// <summary>
+    /// Loads the pauses in effect, which are set through the API. A pause for a finished game has run its course.
+    /// </summary>
+    private async Task LoadPausesAsync()
+    {
+        var pauses = new List<(string, string)>();
+        foreach (var team in _rules.Select(r => r.TeamAbbrev).Distinct())
+        {
+            var pause = await WebhookRuleService.GetPauseAsync(team);
+            if (pause == null) continue;
+
+            if (pause.GameId == null)
+            {
+                pauses.Add((team, "until you resume them."));
+                continue;
+            }
+
+            var game = await NhlApiClient.GetGameLandingAsync(pause.GameId.Value);
+            if (game?.GameState is not ("OVER" or "FINAL" or "OFF"))
+            {
+                pauses.Add((team, game == null ? "for one game." : $"for {game.AwayTeam.Abbrev} @ {game.HomeTeam.Abbrev} only."));
+            }
+        }
+
+        _pauses = pauses;
+    }
+
+    /// <summary>
+    /// Resumes a team's webhooks.
+    /// </summary>
+    private async Task ResumeAsync(string team)
+    {
+        await WebhookRuleService.ResumeAsync(team);
+        await LoadPausesAsync();
     }
 
     /// <summary>
@@ -770,6 +817,11 @@
             WebhookEventType.PeriodEnd => "Period End",
             WebhookEventType.GameEnd => "Game End",
             WebhookEventType.GameStart => "Game Start",
+            WebhookEventType.TeamWin => "Team Win",
+            WebhookEventType.TeamLoss => "Team Loss",
+            WebhookEventType.OvertimeStart => "Overtime Start",
+            WebhookEventType.ShootoutStart => "Shootout Start",
+            WebhookEventType.GameStartingSoon => "Game Starting Soon",
             _ => eventType.ToString()
         };
     }

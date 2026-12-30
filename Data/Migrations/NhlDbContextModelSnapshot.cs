@@ -15,7 +15,7 @@ namespace PuckDrop.Data.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.0");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.16");
 
             modelBuilder.Entity("PuckDrop.Models.Domain.FavoriteTeam", b =>
                 {
@@ -122,6 +122,23 @@ namespace PuckDrop.Data.Migrations
                     b.HasIndex("WebhookRuleId");
 
                     b.ToTable("WebhookLogs");
+                });
+
+            modelBuilder.Entity("PuckDrop.Models.Domain.WebhookPause", b =>
+                {
+                    b.Property<string>("TeamAbbrev")
+                        .HasMaxLength(10)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("GameId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("PausedAt")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("TeamAbbrev");
+
+                    b.ToTable("WebhookPauses");
                 });
 
             modelBuilder.Entity("PuckDrop.Models.Domain.WebhookRule", b =>

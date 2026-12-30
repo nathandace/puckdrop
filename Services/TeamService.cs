@@ -97,7 +97,7 @@ public class TeamService : ITeamService
         return standings.Standings.Select(s => new NhlTeamInfo
         {
             Abbrev = s.TeamAbbrev.Default,
-            Name = $"{s.PlaceName.Default} {s.TeamCommonName.Default}",
+            Name = s.TeamName.Default,
             LogoUrl = s.TeamLogo,
             Conference = s.ConferenceName,
             Division = s.DivisionName
@@ -113,7 +113,6 @@ public class TeamService : ITeamService
         return new List<NhlTeamInfo>
         {
             new() { Abbrev = "ANA", Name = "Anaheim Ducks", PrimaryColor = "#F47A38" },
-            new() { Abbrev = "ARI", Name = "Arizona Coyotes", PrimaryColor = "#8C2633" },
             new() { Abbrev = "BOS", Name = "Boston Bruins", PrimaryColor = "#FFB81C" },
             new() { Abbrev = "BUF", Name = "Buffalo Sabres", PrimaryColor = "#002654" },
             new() { Abbrev = "CGY", Name = "Calgary Flames", PrimaryColor = "#D2001C" },
@@ -140,7 +139,7 @@ public class TeamService : ITeamService
             new() { Abbrev = "STL", Name = "St. Louis Blues", PrimaryColor = "#002F87" },
             new() { Abbrev = "TBL", Name = "Tampa Bay Lightning", PrimaryColor = "#002868" },
             new() { Abbrev = "TOR", Name = "Toronto Maple Leafs", PrimaryColor = "#00205B" },
-            new() { Abbrev = "UTA", Name = "Utah Hockey Club", PrimaryColor = "#69B3E7" },
+            new() { Abbrev = "UTA", Name = "Utah Mammoth", PrimaryColor = "#69B3E7" },
             new() { Abbrev = "VAN", Name = "Vancouver Canucks", PrimaryColor = "#00205B" },
             new() { Abbrev = "VGK", Name = "Vegas Golden Knights", PrimaryColor = "#B4975A" },
             new() { Abbrev = "WSH", Name = "Washington Capitals", PrimaryColor = "#041E42" },

@@ -311,7 +311,7 @@ public class GameSummary
     /// Gets or sets the shootout information.
     /// </summary>
     [JsonPropertyName("shootout")]
-    public List<ShootoutAttempt>? Shootout { get; set; }
+    public ShootoutSummary? Shootout { get; set; }
 
     /// <summary>
     /// Gets or sets the penalties.
@@ -460,6 +460,18 @@ public class AssistInfo
 
 /// <summary>
 /// Represents a shootout attempt.
+/// </summary>
+public class ShootoutSummary
+{
+    /// <summary>
+    /// Gets or sets the shootout attempts, in order.
+    /// </summary>
+    [JsonPropertyName("events")]
+    public List<ShootoutAttempt>? Events { get; set; }
+}
+
+/// <summary>
+/// Represents a single shootout attempt.
 /// </summary>
 public class ShootoutAttempt
 {

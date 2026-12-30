@@ -17,6 +17,7 @@ public class WebhookDispatchService : IWebhookDispatchService
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IDbContextFactory<NhlDbContext> _dbContextFactory;
     private readonly IWebhookNotificationService _notificationService;
+    private readonly IWebhookRuleService _ruleService;
     private readonly ILogger<WebhookDispatchService> _logger;
 
     private const int MaxRetries = 3;
@@ -35,28 +36,43 @@ public class WebhookDispatchService : IWebhookDispatchService
     /// <param name="httpClientFactory">The HTTP client factory.</param>
     /// <param name="dbContextFactory">The database context factory.</param>
     /// <param name="notificationService">The webhook notification service.</param>
+    /// <param name="ruleService">The webhook rule service.</param>
     /// <param name="logger">The logger.</param>
     public WebhookDispatchService(
         IHttpClientFactory httpClientFactory,
         IDbContextFactory<NhlDbContext> dbContextFactory,
         IWebhookNotificationService notificationService,
+        IWebhookRuleService ruleService,
         ILogger<WebhookDispatchService> logger)
     {
         _httpClientFactory = httpClientFactory;
         _dbContextFactory = dbContextFactory;
         _notificationService = notificationService;
+        _ruleService = ruleService;
         _logger = logger;
     }
 
     /// <inheritdoc />
     public async Task<bool> SendWebhookAsync(WebhookRule rule, WebhookPayload payload, CancellationToken cancellationToken = default)
     {
+        if (!await _ruleService.CanFireAsync(rule.Id, payload.GameId, cancellationToken))
+        {
+            _logger.LogInformation("Webhook {RuleName} is paused or disabled - not sent", rule.Name ?? $"#{rule.Id}");
+            return false;
+        }
+
         // Apply configured delay for broadcast/streaming sync
         if (rule.DelaySeconds > 0)
         {
             _logger.LogDebug("Delaying webhook for {Delay}s (rule: {RuleName})",
                 rule.DelaySeconds, rule.Name ?? $"#{rule.Id}");
             await Task.Delay(TimeSpan.FromSeconds(rule.DelaySeconds), cancellationToken);
+
+            // It may have been switched off while we waited
+            if (!await _ruleService.CanFireAsync(rule.Id, payload.GameId, cancellationToken))
+            {
+                return false;
+            }
         }
 
         // Ensure team colors are populated based on the webhook rule's team
@@ -261,6 +277,7 @@ public class WebhookDispatchService : IWebhookDispatchService
             "PeriodStart" => "Period Started",
             "PeriodEnd" => "Period Ended",
             "GameStart" => "Game Starting",
+            "GameStartingSoon" => "Game Starting Soon",
             "GameEnd" => "Game Over",
             _ => eventType
         };
@@ -283,7 +300,7 @@ public class WebhookDispatchService : IWebhookDispatchService
             "GoalieReturned" => 0x2196F3, // Blue
             "PeriodStart" => 0x2196F3, // Blue
             "PeriodEnd" => 0x808080, // Gray
-            "GameStart" => 0x4CAF50, // Green
+            "GameStart" or "GameStartingSoon" => 0x4CAF50, // Green
             "GameEnd" => 0x9C27B0, // Purple
             _ => 0x808080 // Default gray
         };
@@ -309,6 +326,7 @@ public class WebhookDispatchService : IWebhookDispatchService
             "PowerPlayStart" => $"{payload.Details.Team} Power Play ({payload.Details.Strength})",
             "GoaliePulled" => $"{payload.Details.Team} has pulled their goalie",
             "GoalieReturned" => $"{payload.Details.Team} goalie has returned",
+            "GameStartingSoon" => $"{payload.AwayTeam} @ {payload.HomeTeam} is about to start",
             _ => ""
         };
     }
@@ -395,6 +413,7 @@ public class WebhookDispatchService : IWebhookDispatchService
             "PeriodStart" => $"Period {payload.Period} Start",
             "PeriodEnd" => $"Period {payload.Period} End",
             "GameStart" => $"{payload.AwayTeam} @ {payload.HomeTeam}",
+            "GameStartingSoon" => $"Starting soon: {payload.AwayTeam} @ {payload.HomeTeam}",
             "GameEnd" => $"Final: {payload.AwayTeam} {payload.AwayScore} - {payload.HomeScore} {payload.HomeTeam}",
             "OvertimeStart" => "Overtime Start",
             "ShootoutStart" => "Shootout Start",

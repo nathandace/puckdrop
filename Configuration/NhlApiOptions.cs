@@ -58,12 +58,7 @@ public class PollingOptions
     public int IdleIntervalSeconds { get; set; } = 30;
 
     /// <summary>
-    /// Gets or sets the interval for checking live games in seconds.
+    /// Gets or sets the interval for checking for live games and games about to start in seconds.
     /// </summary>
     public int LiveGameCheckIntervalSeconds { get; set; } = 60;
-
-    /// <summary>
-    /// Gets or sets the interval for checking upcoming games for pre-game alerts in seconds.
-    /// </summary>
-    public int UpcomingGameCheckIntervalSeconds { get; set; } = 300;
 }
