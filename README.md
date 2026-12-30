@@ -218,11 +218,14 @@ For full details, and to try requests, open `http://YOUR_PI_IP:5050/swagger`.
 | `GET /api/schedule?team=STL&count=5` | Live game (if any) and upcoming games |
 | `GET /api/webhooks` | Webhook rules and whether each is enabled |
 | `POST /api/webhooks/{id}/enable` or `/disable` | Turn one webhook on or off |
+| `POST /api/webhooks/{id}/delay?change=1` or `?change=-1` | Make one webhook fire a second later or sooner |
+| `POST /api/webhooks/{id}/delay?seconds=25` | Set one webhook's exact delay |
 | `POST /api/webhooks/pause-game?team=STL` | Silence webhooks for the live or next game only |
 | `POST /api/webhooks/pause?team=STL` | Silence webhooks until resumed |
 | `POST /api/webhooks/resume?team=STL` | End either kind of pause |
 
 Pausing leaves each rule's own on/off setting alone, and events missed while paused are not sent later.
+Delays stay between 0 and 120 seconds, and a change applies from the next event.
 Like the web page, the API has no login, so keep Puck Drop on your home network.
 
 Add this to `configuration.yaml`, with your Puck Drop address, and restart Home Assistant:

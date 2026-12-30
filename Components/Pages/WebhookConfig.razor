@@ -578,8 +578,12 @@
     /// Shows the edit rule modal.
     /// </summary>
     /// <param name="rule">The rule to edit.</param>
-    private void ShowEditModal(WebhookRule rule)
+    private async Task ShowEditModal(WebhookRule rule)
     {
+        // This page may have been open a while, and the API can change rules too
+        await LoadRulesAsync();
+        rule = _rules.FirstOrDefault(r => r.Id == rule.Id) ?? rule;
+
         _editingRule = rule;
         _formModel = new WebhookRuleFormModel
         {
@@ -729,8 +733,9 @@
     /// <param name="rule">The rule to toggle.</param>
     private async Task ToggleRuleEnabled(WebhookRule rule)
     {
-        rule.IsEnabled = !rule.IsEnabled;
-        await WebhookRuleService.UpdateRuleAsync(rule);
+        // Only this setting: the rest of our copy may be out of date
+        await WebhookRuleService.SetEnabledAsync(rule.Id, !rule.IsEnabled);
+        await LoadRulesAsync();
     }
 
     /// <summary>

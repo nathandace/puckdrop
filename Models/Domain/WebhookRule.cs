@@ -62,4 +62,9 @@ public class WebhookRule
     /// Useful for syncing with broadcast/streaming delays. Default is 0 (no delay).
     /// </summary>
     public int DelaySeconds { get; set; } = 0;
+
+    /// <summary>
+    /// The longest delay a rule can have, in seconds.
+    /// </summary>
+    public const int MaxDelaySeconds = 120;
 }

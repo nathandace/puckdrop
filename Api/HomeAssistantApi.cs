@@ -113,6 +113,28 @@ public static class HomeAssistantApi
             .Produces<RuleInfo>()
             .Produces<ErrorInfo>(StatusCodes.Status404NotFound);
 
+        webhooks.MapPost("/webhooks/{id:int}/delay", async (
+            int id,
+            [Description("Seconds to add, e.g. 1 to fire later or -1 to fire sooner.")] int? change,
+            [Description("The exact delay to set, instead of a change.")] int? seconds,
+            IWebhookRuleService rules, CancellationToken ct) =>
+        {
+            if (change.HasValue == seconds.HasValue)
+            {
+                return Results.BadRequest(new ErrorInfo("Add either ?change=1 (or -1) or ?seconds=25."));
+            }
+
+            return RuleResult(id, change.HasValue
+                ? await rules.ChangeDelayAsync(id, change.Value, ct)
+                : await rules.SetDelayAsync(id, seconds!.Value, ct));
+        })
+            .WithSummary("Make one webhook fire later or sooner")
+            .WithDescription("Give either change or seconds. The delay always stays between 0 and 120 seconds. "
+                + "It applies from the next event; one that is already waiting keeps its old delay.")
+            .Produces<RuleInfo>()
+            .Produces<ErrorInfo>(StatusCodes.Status400BadRequest)
+            .Produces<ErrorInfo>(StatusCodes.Status404NotFound);
+
         webhooks.MapPost("/webhooks/pause", ([Description(TeamHelp)] string? team, ITeamService teams, INhlApiClient nhl, IWebhookRuleService rules, CancellationToken ct) =>
             ForTeamAsync(team, teams, ct, async t =>
             {
@@ -186,17 +208,15 @@ public static class HomeAssistantApi
     }
 
     private static async Task<IResult> SetEnabledAsync(
-        int id, bool enabled, IWebhookRuleService rules, CancellationToken cancellationToken)
-    {
-        var rule = await rules.GetRuleByIdAsync(id, cancellationToken);
-        if (rule == null)
-        {
-            return Results.NotFound(new ErrorInfo($"Webhook {id} does not exist."));
-        }
+        int id, bool enabled, IWebhookRuleService rules, CancellationToken cancellationToken) =>
+        RuleResult(id, await rules.SetEnabledAsync(id, enabled, cancellationToken));
 
-        rule.IsEnabled = enabled;
-        return Results.Ok(ToRuleInfo(await rules.UpdateRuleAsync(rule, cancellationToken)));
-    }
+    /// <summary>
+    /// Returns a rule, or an error if there was none with that ID.
+    /// </summary>
+    private static IResult RuleResult(int id, WebhookRule? rule) => rule == null
+        ? Results.NotFound(new ErrorInfo($"Webhook {id} does not exist."))
+        : Results.Ok(ToRuleInfo(rule));
 
     private static async Task<StatusInfo> GetStatusAsync(
         string team, INhlApiClient nhl, IWebhookRuleService rules, CancellationToken cancellationToken)

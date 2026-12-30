@@ -39,6 +39,33 @@ public interface IWebhookRuleService
     Task<WebhookRule> UpdateRuleAsync(WebhookRule rule, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Turns a rule on or off without touching its other settings.
+    /// </summary>
+    /// <param name="id">The rule ID.</param>
+    /// <param name="enabled">Whether the rule should be enabled.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The updated rule, or null if it does not exist.</returns>
+    Task<WebhookRule?> SetEnabledAsync(int id, bool enabled, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Sets a rule's delay, kept between 0 and <see cref="WebhookRule.MaxDelaySeconds"/>.
+    /// </summary>
+    /// <param name="id">The rule ID.</param>
+    /// <param name="seconds">The new delay.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The updated rule, or null if it does not exist.</returns>
+    Task<WebhookRule?> SetDelayAsync(int id, int seconds, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Makes a rule's delay longer or shorter, kept between 0 and <see cref="WebhookRule.MaxDelaySeconds"/>.
+    /// </summary>
+    /// <param name="id">The rule ID.</param>
+    /// <param name="change">The seconds to add. Negative to shorten the delay.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The updated rule, or null if it does not exist.</returns>
+    Task<WebhookRule?> ChangeDelayAsync(int id, int change, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Deletes a webhook rule.
     /// </summary>
     /// <param name="id">The rule ID.</param>

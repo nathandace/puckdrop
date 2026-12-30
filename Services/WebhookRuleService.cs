@@ -80,6 +80,41 @@ public class WebhookRuleService : IWebhookRuleService
     }
 
     /// <inheritdoc />
+    public async Task<WebhookRule?> SetEnabledAsync(int id, bool enabled, CancellationToken cancellationToken = default)
+    {
+        await using var context = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
+        await context.WebhookRules.Where(r => r.Id == id).ExecuteUpdateAsync(s => s
+            .SetProperty(r => r.IsEnabled, enabled)
+            .SetProperty(r => r.UpdatedAt, DateTime.UtcNow), cancellationToken);
+        return await GetRuleByIdAsync(id, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task<WebhookRule?> SetDelayAsync(int id, int seconds, CancellationToken cancellationToken = default)
+    {
+        seconds = Math.Clamp(seconds, 0, WebhookRule.MaxDelaySeconds);
+
+        await using var context = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
+        await context.WebhookRules.Where(r => r.Id == id).ExecuteUpdateAsync(s => s
+            .SetProperty(r => r.DelaySeconds, seconds)
+            .SetProperty(r => r.UpdatedAt, DateTime.UtcNow), cancellationToken);
+        return await GetRuleByIdAsync(id, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task<WebhookRule?> ChangeDelayAsync(int id, int change, CancellationToken cancellationToken = default)
+    {
+        change = Math.Clamp(change, -WebhookRule.MaxDelaySeconds, WebhookRule.MaxDelaySeconds);
+
+        // The database does the adding, so quick repeated taps all count
+        await using var context = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
+        await context.WebhookRules.Where(r => r.Id == id).ExecuteUpdateAsync(s => s
+            .SetProperty(r => r.DelaySeconds, r => Math.Max(0, Math.Min(WebhookRule.MaxDelaySeconds, r.DelaySeconds + change)))
+            .SetProperty(r => r.UpdatedAt, DateTime.UtcNow), cancellationToken);
+        return await GetRuleByIdAsync(id, cancellationToken);
+    }
+
+    /// <inheritdoc />
     public async Task<bool> DeleteRuleAsync(int id, CancellationToken cancellationToken = default)
     {
         await using var context = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
