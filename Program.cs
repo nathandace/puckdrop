@@ -56,6 +56,19 @@ builder.Services.AddSingleton<GameStateContainer>();
 // Register background services
 builder.Services.AddHostedService<GamePollingBackgroundService>();
 
+// Describe the API for the Swagger page
+builder.Services.ConfigureHttpJsonOptions(options =>
+    options.SerializerOptions.NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict);
+builder.Services.AddOpenApi(options => options.AddDocumentTransformer((document, _, _) =>
+{
+    document.Info.Title = "Puck Drop API";
+    document.Info.Description = "Game schedule and webhook control, for Home Assistant dashboards and voice commands. "
+        + "Requests sent from this page are real: pausing here pauses your webhooks.";
+    // Use whatever address the page was opened on
+    document.Servers?.Clear();
+    return Task.CompletedTask;
+}));
+
 var app = builder.Build();
 
 // Allow embedding in iframes (for Home Assistant dashboard)
@@ -91,6 +104,12 @@ app.UseAntiforgery();
 
 app.MapStaticAssets();
 app.MapHomeAssistantApi();
+app.MapOpenApi();
+app.UseSwaggerUI(options =>
+{
+    options.DocumentTitle = "Puck Drop API";
+    options.SwaggerEndpoint("/openapi/v1.json", "Puck Drop API");
+});
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode();
 

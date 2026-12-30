@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using PuckDrop.Models.Api;
 using PuckDrop.Models.Domain;
 using PuckDrop.Services;
@@ -10,27 +11,64 @@ namespace PuckDrop.Api;
 /// </summary>
 public static class HomeAssistantApi
 {
+    private const string TeamHelp = "Team abbreviation, e.g. STL. Defaults to the favorite team.";
+
     /// <summary>
     /// A game as seen by one team.
     /// </summary>
+    [Description("A game as seen by one team.")]
     public record GameInfo(
-        int Id, string State, DateTime StartTimeUtc, bool IsHome, string Opponent, string OpponentName,
-        string Summary, string? Venue, int? Score, int? OpponentScore);
+        int Id,
+        [property: Description("\"live\" or \"upcoming\".")] string State,
+        DateTime StartTimeUtc,
+        bool IsHome,
+        string Opponent,
+        string OpponentName,
+        [property: Description("Away @ home, e.g. \"STL @ VGK\".")] string Summary,
+        string? Venue,
+        [property: Description("The team's own score. Null unless the game is live.")] int? Score,
+        [property: Description("Null unless the game is live.")] int? OpponentScore);
 
     /// <summary>
     /// Whether a team's webhooks will fire. Mode is "on", "paused" or "paused_for_game".
     /// </summary>
-    public record WebhookState(bool Active, string Mode, int EnabledRules, int TotalRules);
+    [Description("Whether a team's webhooks will fire.")]
+    public record WebhookState(
+        [property: Description("True when webhooks are not paused and at least one rule is enabled.")] bool Active,
+        [property: Description("\"on\", \"paused\" (until resumed) or \"paused_for_game\" (ends by itself after the game).")] string Mode,
+        int EnabledRules,
+        int TotalRules);
 
     /// <summary>
     /// Everything a dashboard needs in one call. Game is the live game, or else the next one.
     /// </summary>
-    public record StatusInfo(string Team, string TeamName, GameInfo? Game, WebhookState Webhooks);
+    public record StatusInfo(
+        string Team,
+        string TeamName,
+        [property: Description("The live game, or else the next one. Null when there is none or the NHL is unreachable.")] GameInfo? Game,
+        WebhookState Webhooks);
+
+    /// <summary>
+    /// A team's live and upcoming games.
+    /// </summary>
+    public record ScheduleInfo(string Team, IEnumerable<GameInfo> Games);
+
+    /// <summary>
+    /// Why a request failed.
+    /// </summary>
+    public record ErrorInfo(string Error);
 
     /// <summary>
     /// A webhook rule, without its target URL (Home Assistant webhook IDs are secrets).
     /// </summary>
-    public record RuleInfo(int Id, string? Name, string Team, string EventType, bool Enabled, int DelaySeconds);
+    [Description("A webhook rule. The target URL is left out because Home Assistant webhook IDs are secrets.")]
+    public record RuleInfo(
+        int Id,
+        string? Name,
+        string Team,
+        [property: Description("The event that triggers it, e.g. GoalScored or PowerPlayStart.")] string EventType,
+        [property: Description("The rule's own setting. A pause does not change it.")] bool Enabled,
+        int DelaySeconds);
 
     /// <summary>
     /// Maps the API endpoints.
@@ -39,38 +77,53 @@ public static class HomeAssistantApi
     public static void MapHomeAssistantApi(this IEndpointRouteBuilder app)
     {
         var api = app.MapGroup("/api");
+        var games = api.MapGroup("").WithTags("Games");
+        var webhooks = api.MapGroup("").WithTags("Webhooks");
 
-        api.MapGet("/status", (string? team, ITeamService teams, INhlApiClient nhl, IWebhookRuleService rules, CancellationToken ct) =>
-            ForTeamAsync(team, teams, ct, async t => Results.Ok(await GetStatusAsync(t, nhl, rules, ct))));
+        games.MapGet("/status", ([Description(TeamHelp)] string? team, ITeamService teams, INhlApiClient nhl, IWebhookRuleService rules, CancellationToken ct) =>
+            ForTeamAsync(team, teams, ct, async t => Results.Ok(await GetStatusAsync(t, nhl, rules, ct))))
+            .WithSummary("Live or next game, and whether webhooks are on")
+            .ForTeam<StatusInfo>();
 
-        api.MapGet("/schedule", (string? team, int? count, ITeamService teams, INhlApiClient nhl, CancellationToken ct) =>
+        games.MapGet("/schedule", ([Description(TeamHelp)] string? team, [Description("How many games to return, 1 to 82. Defaults to 5.")] int? count, ITeamService teams, INhlApiClient nhl, CancellationToken ct) =>
             ForTeamAsync(team, teams, ct, async t =>
             {
-                var games = await GetUpcomingAsync(t, nhl, ct);
-                return games == null
+                var upcoming = await GetUpcomingAsync(t, nhl, ct);
+                return upcoming == null
                     ? NhlUnavailable()
-                    : Results.Ok(new { team = t, games = games.Take(Math.Clamp(count ?? 5, 1, 82)) });
-            }));
+                    : Results.Ok(new ScheduleInfo(t, upcoming.Take(Math.Clamp(count ?? 5, 1, 82))));
+            }))
+            .WithSummary("Live game (if any) and upcoming games")
+            .ForTeam<ScheduleInfo>()
+            .Produces<ErrorInfo>(StatusCodes.Status503ServiceUnavailable);
 
-        api.MapGet("/webhooks", async (IWebhookRuleService rules, CancellationToken ct) =>
-            (await rules.GetAllRulesAsync(ct)).Select(ToRuleInfo));
+        webhooks.MapGet("/webhooks", async (IWebhookRuleService rules, CancellationToken ct) =>
+            (await rules.GetAllRulesAsync(ct)).Select(ToRuleInfo))
+            .WithSummary("All webhook rules and whether each is enabled");
 
-        api.MapPost("/webhooks/{id:int}/enable", (int id, IWebhookRuleService rules, CancellationToken ct) =>
-            SetEnabledAsync(id, true, rules, ct));
+        webhooks.MapPost("/webhooks/{id:int}/enable", (int id, IWebhookRuleService rules, CancellationToken ct) =>
+            SetEnabledAsync(id, true, rules, ct))
+            .WithSummary("Turn one webhook on")
+            .Produces<RuleInfo>()
+            .Produces<ErrorInfo>(StatusCodes.Status404NotFound);
 
-        api.MapPost("/webhooks/{id:int}/disable", (int id, IWebhookRuleService rules, CancellationToken ct) =>
-            SetEnabledAsync(id, false, rules, ct));
+        webhooks.MapPost("/webhooks/{id:int}/disable", (int id, IWebhookRuleService rules, CancellationToken ct) =>
+            SetEnabledAsync(id, false, rules, ct))
+            .WithSummary("Turn one webhook off")
+            .Produces<RuleInfo>()
+            .Produces<ErrorInfo>(StatusCodes.Status404NotFound);
 
-        // Off until resumed
-        api.MapPost("/webhooks/pause", (string? team, ITeamService teams, INhlApiClient nhl, IWebhookRuleService rules, CancellationToken ct) =>
+        webhooks.MapPost("/webhooks/pause", ([Description(TeamHelp)] string? team, ITeamService teams, INhlApiClient nhl, IWebhookRuleService rules, CancellationToken ct) =>
             ForTeamAsync(team, teams, ct, async t =>
             {
                 await rules.PauseAsync(t, null, ct);
                 return Results.Ok(await GetStatusAsync(t, nhl, rules, ct));
-            }));
+            }))
+            .WithSummary("Silence a team's webhooks until resumed")
+            .WithDescription("Each rule keeps its own on/off setting. Events missed while paused are not sent later.")
+            .ForTeam<StatusInfo>();
 
-        // Off for the live game, or else the next one; later games are unaffected
-        api.MapPost("/webhooks/pause-game", (string? team, ITeamService teams, INhlApiClient nhl, IWebhookRuleService rules, CancellationToken ct) =>
+        webhooks.MapPost("/webhooks/pause-game", ([Description(TeamHelp)] string? team, ITeamService teams, INhlApiClient nhl, IWebhookRuleService rules, CancellationToken ct) =>
             ForTeamAsync(team, teams, ct, async t =>
             {
                 var game = (await GetUpcomingAsync(t, nhl, ct))?.FirstOrDefault();
@@ -81,18 +134,33 @@ public static class HomeAssistantApi
 
                 await rules.PauseAsync(t, game.Id, ct);
                 return Results.Ok(await GetStatusAsync(t, nhl, rules, ct));
-            }));
+            }))
+            .WithSummary("Silence a team's webhooks for one game")
+            .WithDescription("Applies to the live game, or else the next one, and ends by itself. "
+                + "Returns 503 and pauses nothing if no game can be found.")
+            .ForTeam<StatusInfo>()
+            .Produces<ErrorInfo>(StatusCodes.Status503ServiceUnavailable);
 
-        api.MapPost("/webhooks/resume", (string? team, ITeamService teams, INhlApiClient nhl, IWebhookRuleService rules, CancellationToken ct) =>
+        webhooks.MapPost("/webhooks/resume", ([Description(TeamHelp)] string? team, ITeamService teams, INhlApiClient nhl, IWebhookRuleService rules, CancellationToken ct) =>
             ForTeamAsync(team, teams, ct, async t =>
             {
                 await rules.ResumeAsync(t, ct);
                 return Results.Ok(await GetStatusAsync(t, nhl, rules, ct));
-            }));
+            }))
+            .WithSummary("End either kind of pause")
+            .ForTeam<StatusInfo>();
     }
 
+    /// <summary>
+    /// Documents the responses shared by every endpoint that takes a team.
+    /// </summary>
+    private static RouteHandlerBuilder ForTeam<T>(this RouteHandlerBuilder endpoint) => endpoint
+        .Produces<T>()
+        .Produces<ErrorInfo>(StatusCodes.Status400BadRequest)
+        .Produces<ErrorInfo>(StatusCodes.Status404NotFound);
+
     private static IResult NhlUnavailable(string message = "The NHL schedule is not available right now.") =>
-        Results.Json(new { error = message }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        Results.Json(new ErrorInfo(message), statusCode: StatusCodes.Status503ServiceUnavailable);
 
     private static RuleInfo ToRuleInfo(WebhookRule rule) =>
         new(rule.Id, rule.Name, rule.TeamAbbrev, rule.EventType.ToString(), rule.IsEnabled, rule.DelaySeconds);
@@ -109,12 +177,12 @@ public static class HomeAssistantApi
 
         if (team == null)
         {
-            return Results.BadRequest(new { error = "No favorite team is set. Pick one in Puck Drop or add ?team=STL." });
+            return Results.BadRequest(new ErrorInfo("No favorite team is set. Pick one in Puck Drop or add ?team=STL."));
         }
 
         return TeamLogoHelper.TeamNames.ContainsKey(team)
             ? await handler(team)
-            : Results.NotFound(new { error = $"Unknown team '{team}'." });
+            : Results.NotFound(new ErrorInfo($"Unknown team '{team}'."));
     }
 
     private static async Task<IResult> SetEnabledAsync(
@@ -123,7 +191,7 @@ public static class HomeAssistantApi
         var rule = await rules.GetRuleByIdAsync(id, cancellationToken);
         if (rule == null)
         {
-            return Results.NotFound(new { error = $"Webhook {id} does not exist." });
+            return Results.NotFound(new ErrorInfo($"Webhook {id} does not exist."));
         }
 
         rule.IsEnabled = enabled;

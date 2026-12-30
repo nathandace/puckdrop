@@ -192,6 +192,7 @@ actions:
 ### Dashboard and Voice Control
 
 Puck Drop has a small JSON API. `team` is optional everywhere and defaults to your favorite team.
+For full details, and to try requests, open `http://YOUR_PI_IP:5050/swagger`.
 
 | Request | What it does |
 |---------|--------------|
