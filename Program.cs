@@ -56,6 +56,9 @@ builder.Services.AddSingleton<GameStateContainer>();
 // Register background services
 builder.Services.AddHostedService<GamePollingBackgroundService>();
 
+// .NET blocks other sites from embedding pages by default. Leave that to the header set below.
+builder.Services.AddAntiforgery(options => options.SuppressXFrameOptionsHeader = true);
+
 // Describe the API for the Swagger page
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict);
@@ -111,6 +114,6 @@ app.UseSwaggerUI(options =>
     options.SwaggerEndpoint("/openapi/v1.json", "Puck Drop API");
 });
 app.MapRazorComponents<App>()
-    .AddInteractiveServerRenderMode();
+    .AddInteractiveServerRenderMode(options => options.ContentSecurityFrameAncestorsPolicy = null);
 
 app.Run();
