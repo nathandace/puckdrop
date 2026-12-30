@@ -5,7 +5,7 @@ A real-time NHL game tracker with webhook support for home automation. Track you
 ## Features
 
 - **Live Game Tracking** - Real-time scores, play-by-play, and game statistics
-- **Team Dashboard** - Follow your favorite teams with schedules, rosters, and standings
+- **Team Dashboard** - Pick a favorite team and see its schedule, roster, and standings
 - **Player Stats** - Detailed player statistics and career information
 - **Webhook Integration** - Trigger smart home automations on game events
 - **Home Assistant Ready** - Webhooks with team colors, plus an API for dashboards and voice control
@@ -17,27 +17,29 @@ Configure webhooks to trigger on any of these events:
 | Event | Description |
 |-------|-------------|
 | `GoalScored` | When your team scores |
-| `PenaltyCommitted` | When a penalty is called |
-| `PowerPlayStart` | When your team goes on the power play |
-| `PowerPlayEnd` | When the power play ends |
-| `GoaliePulled` | When the goalie is pulled |
-| `GoalieReturned` | When the goalie returns |
-| `PeriodStart` | When a period begins |
+| `PenaltyCommitted` | When your team takes a penalty |
+| `PowerPlayStart` | When your team goes on the power play, or a 5-on-4 becomes a 5-on-3 |
+| `PowerPlayEnd` | When your team's power play ends |
+| `GoaliePulled` | When your team pulls its goalie for an extra attacker |
+| `GoalieReturned` | When your team's goalie returns |
+| `PeriodStart` | When a period after the first begins, including overtime |
 | `PeriodEnd` | When a period ends |
 | `GameStart` | When the game starts (period 1) |
 | `GameEnd` | When the game ends |
-| `TeamWin` / `TeamLoss` | When the result is final |
+| `TeamWin` / `TeamLoss` | When the NHL marks the result final |
 | `OvertimeStart` / `ShootoutStart` | When overtime or a shootout begins |
 | `GameStartingSoon` | 30 minutes before the scheduled start (`PreGameReminderMinutes` in `appsettings.json`) |
 
+Each rule can also wait up to 120 seconds before sending, to match your broadcast or streaming delay.
+
 ## Webhook Payload
 
-Webhooks send JSON payloads with game context and team colors for smart lighting:
+Webhooks send JSON with game context and team colors for smart lighting. This is a goal in the **Generic** format:
 
 ```json
 {
   "eventType": "GoalScored",
-  "timestamp": "2024-12-08T20:30:00Z",
+  "timestamp": "2024-12-09T02:30:00Z",
   "gameId": 2024020001,
   "period": 2,
   "timeInPeriod": "15:30",
@@ -45,24 +47,33 @@ Webhooks send JSON payloads with game context and team colors for smart lighting
   "awayTeam": "CHI",
   "homeScore": 3,
   "awayScore": 1,
-  "teamColors": [
-    { "r": 0, "g": 47, "b": 135 },
-    { "r": 255, "g": 184, "b": 28 },
-    { "r": 255, "g": 255, "b": 255 }
-  ],
   "details": {
     "team": "STL",
     "player": "Jordan Kyrou",
-    "jerseyNumber": 25
-  }
+    "jerseyNumber": 25,
+    "assists": ["Robert Thomas"],
+    "goalType": null,
+    "penaltyType": null,
+    "penaltyMinutes": null,
+    "strength": null
+  },
+  "team_colors": [
+    { "r": 0, "g": 47, "b": 135 },
+    { "r": 252, "g": 181, "b": 20 },
+    { "r": 255, "g": 255, "b": 255 }
+  ]
 }
 ```
 
+Fields that don't apply to an event are `null`, and `details` itself is `null` for some game and period events.
+
 ## Supported Payload Formats
 
-- **Generic JSON** - Standard JSON payload for any webhook consumer
+- **Generic** - The JSON shown above, for any webhook consumer
 - **Discord** - Rich embeds formatted for Discord webhooks
-- **Home Assistant** - Optimized for Home Assistant automations
+- **HomeAssistant** - Fields in snake_case under `data`, for example `trigger.json.data.team_colors`, with `event_type` set to a name like `nhl_goalscored`
+
+You can also write your own JSON template for a rule. The form lists the available placeholders.
 
 ## Getting Started
 
@@ -75,8 +86,8 @@ Webhooks send JSON payloads with game context and team colors for smart lighting
 
 ```bash
 # Clone the repository
-git clone https://github.com/nathandace/nhl.git
-cd nhl
+git clone https://github.com/nathandace/puckdrop.git
+cd puckdrop
 
 # Restore dependencies
 dotnet restore
@@ -85,25 +96,26 @@ dotnet restore
 dotnet run
 ```
 
-The app will be available at `https://localhost:5001` or `http://localhost:5000`.
+The app will be available at `http://localhost:5056`. The database is created on first run.
 
 ### Configuration
 
-Edit `appsettings.json` to configure:
+The defaults in `appsettings.json` work as they are. The settings you are most likely to change:
 
-```json
-{
-  "ConnectionStrings": {
-    "DefaultConnection": "Data Source=puckdrop.db"
-  }
-}
-```
+| Setting | Default | What it does |
+|---------|---------|--------------|
+| `ConnectionStrings:DefaultConnection` | `Data Source=nhl.db` | SQLite database file |
+| `NhlApi:Polling:ActiveIntervalSeconds` | `3` | How often a live game is checked |
+| `NhlApi:Polling:LiveGameCheckIntervalSeconds` | `60` | How often to look for live games and games about to start |
+| `Webhooks:PreGameReminderMinutes` | `30` | How long before a game `GameStartingSoon` fires |
+
+Restart the app after changing a setting. Deploying replaces `appsettings.json` on the Pi, so change it in your copy of the project.
 
 ## Deployment
 
 ### Raspberry Pi
 
-A deployment script is included for Raspberry Pi:
+A deployment script is included for a 64-bit Raspberry Pi OS. Run it from Bash (Git Bash works on Windows). Your Pi user needs SSH access and `sudo` without a password.
 
 1. Edit `pi-deploy.sh` and set your Pi's configuration:
    ```bash
@@ -115,14 +127,16 @@ A deployment script is included for Raspberry Pi:
 
 2. Run the deployment:
    ```bash
-   ./pi-deploy.sh
+   bash pi-deploy.sh
    ```
 
 The script will:
 - Build a self-contained ARM64 binary (no .NET required on Pi)
 - Copy files to your Pi via SCP
 - Set up a systemd service for auto-start
-- Start the application
+- Start the application, keeping the database already on the Pi
+
+The app will then be at `http://YOUR_PI_IP:5050`. If you change `PI_PORT`, also change the port in the script's `fuser` line.
 
 ### Service Management
 
@@ -149,8 +163,8 @@ sudo systemctl stop puckdrop
 3. Copy the webhook ID
 4. In Puck Drop, go to **Webhooks** and create a new rule:
    - Select your team
-   - Choose the event type (e.g., GoalScored)
-   - Set format to **Home Assistant**
+   - Choose the event type (e.g., Goal Scored)
+   - Set format to **HomeAssistant**
    - Enter your webhook URL: `http://your-ha-ip:8123/api/webhook/YOUR_WEBHOOK_ID`
 
 ### Example: Goal Celebration Automation
@@ -162,8 +176,8 @@ triggers:
     webhook_id: "YOUR_WEBHOOK_ID"
     local_only: true
 actions:
-  # Play goal horn audio
-  - action: notify.media_player_YOUR_DEVICE
+  # Play goal horn audio on an Amazon Echo (needs the Alexa Media Player integration)
+  - action: notify.alexa_media_YOUR_DEVICE
     data:
       message: "<audio src='https://YOUR_URL/local/audio/goal_song.mp3'/>"
       data:
@@ -188,6 +202,10 @@ actions:
         - delay:
             milliseconds: 500
 ```
+
+### Showing Puck Drop on a Dashboard
+
+Add a **Webpage** card or dashboard with the address `http://YOUR_PI_IP:5050`. If you open Home Assistant over `https`, the browser will block it unless Puck Drop is also served over `https`.
 
 ### Dashboard and Voice Control
 
@@ -272,7 +290,7 @@ actions:
 
 - **Framework**: ASP.NET Core 10 with Blazor Server
 - **Database**: SQLite with Entity Framework Core
-- **API**: NHL Edge API (api-web.nhle.com)
+- **Data**: The NHL's public web API (api-web.nhle.com), which is not officially documented
 
 ## License
 
